@@ -1,0 +1,12 @@
+.DS_Store
+.env
+data/
+*.pyc
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+.idea/
+google_auth.json
+config/auth/firebase_credentials.json
+*firebase*adminsdk*.json

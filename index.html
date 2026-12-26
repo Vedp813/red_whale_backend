@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head><title>Get Firebase ID Token</title></head>
+<body>
+<button onclick="signIn()">Sign in with Google</button>
+<script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
+<script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-auth.js"></script>
+<script>
+    const firebaseConfig = {
+      apiKey: "AIzaSyCo577Q2ICKXbAf5m07E8VxlwX9u9Q4zFg",
+      authDomain: "redwhale-backend.firebaseapp.com",
+    };
+    firebase.initializeApp(firebaseConfig);
+
+    const provider = new firebase.auth.GoogleAuthProvider();
+
+    function signIn() {
+      firebase.auth().signInWithPopup(provider)
+        .then(result => result.user.getIdToken())
+        .then(idToken => {
+          console.log("Your Firebase ID Token:", idToken);
+          alert("Token copied to console!");
+        });
+    }
+</script>
+</body>
+</html>

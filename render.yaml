@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: redwhale-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: CORS_ORIGINS
+        value: "*"
+      # Add these 2 secrets in the Render Dashboard -> Environment:
+      # 1) MONGODB_URI               (Free MongoDB Atlas connection string)
+      # 2) FIREBASE_CREDENTIALS_JSON (Base64 or raw JSON of config/auth/firebase_credentials.json)

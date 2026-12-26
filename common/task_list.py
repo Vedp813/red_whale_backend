@@ -1,0 +1,41 @@
+TASK_LIST = {
+    0: f'Call an old friend or family member: Spend at least 10 minutes catching up via phone or video call. (E.g. reminisce about a shared memory or simply chat.) Research shows one good conversation can make your whole day better',
+    1: f'Nature walk: Take a 30-minute walk in a park or natural area you’ve never visited. Pay attention to five new things (a flower, a bird, an insect, etc.). Note what you saw in your phone. A change of scenery and gentle exercise can be refreshing.',
+    2: f'Visit a new café or shop: Go to a coffee/tea shop or street food stall you’ve never tried and order something you usually wouldn’t (e.g. matcha latte, falafel). Trying new foods or drinks can be fun and culturally enriching.',
+    3: f'Guided meditation (15 min): Use a meditation app or online video for a 15-minute guided breath awareness session. Focus on your breath and let thoughts pass without judgment. (Note: a 20-min meditation was shown to increase focus on cognitive tasks.)',
+    4: f'Brain puzzle (Sudoku/Crossword): Solve a medium-level Sudoku or crossword. (If none handy, use a free puzzle app or website.) This exercises your brain and concentration.',
+    5: f'Learn a new piece of art or music: Spend time learning a short song on an instrument (e.g. first 30 seconds of a guitar tune) or a simple dance move. Record a 15-second video or audio of yourself performing it (for extra points). Creativity primes well-being',
+    6: f'Donate items: Collect clothes, books, or toys you no longer need and donate them to a local charity or shelter. Decluttering and giving to others provides a sense of purpose and joy.',
+
+    7: f'Send a thoughtful message: Text or message someone you haven’t spoken to recently, and share a genuine compliment or positive memory.(For example, thank a cousin for being a great friend.) Small acts of caring communication can strengthen bonds.',
+    8: f'Write and share something original: Write a short poem or a two-sentence story about your day or surroundings. (Bonus: illustrate or decorate it.) Producing something creative and personal often boosts mood.',
+    9: f'Stargazing or sky-watching: In the evening, go outside and look at the sky for 10 minutes. Try to identify at least two constellations (or the Big Dipper). Quietly observing nature (or the night sky) promotes mindfulness and a sense of wonder.',
+    10: f'Yoga or stretching: Do a 15-minute beginner yoga video (try a “Yoga for beginners” YouTube tutorial). Pay attention to how your body feels. Yoga reduces anxiety and improves flexibility.',
+    11: f'Educational video: Watch 2 short educational videos (e.g. TED-Ed or Kurzgesagt) on topics you know little about. Summarize one new fact in a note. Exposing yourself to new ideas broadens perspective.',
+    12: f'Compliment someone: Give 3 genuine compliments (to family, friends, classmates or coworkers). A sincere compliment strengthens connections and creates positive feelings.',
+    13: f'Explore virtually: Use Google Earth or Maps to “visit” a random landmark or distant city for 10 minutes. Look at street view, learn one interesting fact about it. Virtual travel introduces variety when real travel isn’t possible.',
+
+    14: f'Hang out with a peer: Invite a schoolmate or co-worker for coffee or a short walk. During this 15–20 minute break, focus on actively listening and asking open questions (catching up, joking, or discussing interests).',
+    15: f'Cook a global dish: Try making one new recipe from another culture (for example, a curry, pasta dish, or sushi). Follow an online recipe and enjoy the meal. Learning cooking skills broadens experience and rewards effort.',
+    16: f'Plant or garden: If you have a plant at home, spend time repotting or tending to it (watering, trimming). Or, plant a new seed or seedling in a pot or garden. Nurturing a plant provides a calm, grounding activity in nature.',
+    17: f'Deep-breathing exercise: Spend 5 minutes doing paced breathing (inhale 4 sec, hold 2 sec, exhale 6 sec). Closing your eyes, breathe slowly. This can be done seated at home or work to recharge.',
+    18: f'Read a research snippet: Read one research summary or science article (e.g. an abstract from a science news site or blog) about any topic (space, biology, psychology, etc.). Take 10 minutes to read and note 2 interesting points.',
+    19: f'Volunteer or help out: Spend 30 minutes helping someone in need (assist a neighbor with groceries, volunteer at a community kitchen, or tutor a peer). Even brief volunteering activates the brain’s reward centers.',
+    20: f'Different route or place: On your way to a usual destination (work, school, shop), take a completely new path or mode of travel (walk instead of bus, bike instead of drive). Notice surroundings you normally miss.',
+
+    21: f'Family video chat: Organize a quick video call with a relative (grandparent, sibling, cousin) and share what’s new in your life. Even a single intentional reach-out fulfills our belonging need and reduces loneliness.',
+    22: f'Language learning challenge: Learn 5 useful phrases in a foreign language (e.g. greetings, thank-yous). Use each phrase in a sentence or a voice note. Even basic language practice sparks curiosity and learning.',
+    23: f'Bike ride or new route: Ride a bike or walk along a route you normally wouldn’t (e.g. take a different street home). Exploring a new trail or neighborhood brings that “novel experiences boost happiness” effect.',
+    24: f'Gratitude journaling: Write down three things you’re thankful and why (even small things count). Reflecting on gratitude can improve well-being by shifting focus to positives.',
+    25: f'Learn a quick concept: Spend 10 minutes learning a new math or science concept (for example, watch a Khan Academy video or read a blog about a physics principle). Teaching the concept (even to an imaginary audience) can help retain it.',
+    26: f'Buy a small gift: Without obligation, buy a small treat (coffee, snack, or flower) for someone – it could be a friend, classmate or even a stranger (hand to a colleague with a note “Enjoy this!”). This unexpected kindness boosts both your mood and theirs.',
+    27: f'Try a new hobby snippet: Spend 30 minutes trying something totally new: juggling, a magic trick, or beatboxing (use a YouTube tutorial).  Even a short taste of a hobby sparks enthusiasm.',
+
+    28: f'Cultural media dive: Watch a stand-up comedy show or a movie from another country (with subtitles) or listen to a foreign-language song and look up the lyrics.  Immersing in another culture briefly adds variety.',
+    29: f'Origami or craft: Make three different origami figures (crane, frog, box) or do another small craft (like a friendship bracelet). Simple crafts sharpen focus and yield a tangible creation to be proud of.',
+    30: f'Feed local wildlife: Bring birdseed or grain and feed pigeons, ducks, or squirrels in a park. Watching and caring for animals can lift spirits and is an easy act of kindness outdoors.',
+    31: f'Tech-free wind-down: For the rest of the evening, spend 20 minutes tech-free (no screens). Sit quietly or listen to calming music and reflect on your day. Reducing screen time before bed can improve sleep and relaxation.',
+    32: f'Strategy game: Play a logic or strategy board game (chess, checkers, or a strategy mobile game) for 20 minutes with a friend or computer. Figuring out strategy engages multiple areas of the brain.',
+    33: f'Feed the hungry: Pack and give out a simple care package (sandwich or snack and water) to someone homeless or in need (or donate food to a shelter). Directly helping someone creates a strong sense of social connection.',
+
+}
