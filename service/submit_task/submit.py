@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import io
 import os
@@ -20,6 +22,7 @@ from service.auth.login import (
 )
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+TupleResult = tuple[Optional[str], Optional[tuple[str, str, str]]]
 
 
 def _upload_to_minio_sync(bucket: str, object_name: str, data: bytes, content_type: str) -> None:
@@ -109,9 +112,6 @@ async def _store_optional_image(
             )
 
     return object_name, None
-
-
-TupleResult = tuple[Optional[str], Optional[tuple[str, str, str]]]
 
 
 async def _cleanup_uploaded_image(cleanup_info: Optional[tuple[str, str, str]]) -> None:

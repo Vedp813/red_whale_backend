@@ -13,10 +13,12 @@ from config.log.logger import logger
 
 
 def _load_credential_dict_from_env(raw_value: str) -> dict:
-    cleaned = raw_value.strip()
+    cleaned = raw_value.strip().strip('"').strip("'")
     if cleaned.startswith("{"):
         return json.loads(cleaned)
-    decoded = base64.b64decode(cleaned).decode("utf-8")
+    # Add base64 padding if stripped during copy-paste
+    padded = cleaned + ("=" * (-len(cleaned) % 4))
+    decoded = base64.b64decode(padded).decode("utf-8")
     return json.loads(decoded)
 
 
@@ -41,13 +43,20 @@ def initialise_firebase() -> None:
 
     env_json = os.getenv("FIREBASE_CREDENTIALS_JSON", "").strip()
     if env_json:
-        cred_dict = _load_credential_dict_from_env(env_json)
-        if "private_key" in cred_dict and "\\n" in cred_dict["private_key"]:
-            cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
-        cred = credentials.Certificate(cred_dict)
-        firebase_admin.initialize_app(cred, options=options)
-        logger.info("Firebase Admin initialized from FIREBASE_CREDENTIALS_JSON env var.")
-        return
+        try:
+            cred_dict = _load_credential_dict_from_env(env_json)
+            if "private_key" in cred_dict and "\\n" in cred_dict["private_key"]:
+                cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
+            cred = credentials.Certificate(cred_dict)
+            firebase_admin.initialize_app(cred, options=options)
+            logger.info("Firebase Admin initialized from FIREBASE_CREDENTIALS_JSON env var.")
+            return
+        except Exception as exc:
+            logger.warning(
+                f"Could not parse FIREBASE_CREDENTIALS_JSON ({exc}); "
+                "falling back to Google x509 public-cert token verification."
+            )
+            return
 
     custom_path = os.getenv("FIREBASE_CREDENTIALS_PATH", "").strip()
     cred_path = Path(custom_path) if custom_path else (Path(__file__).parent / "firebase_credentials.json")
