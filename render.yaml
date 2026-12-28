@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: redwhale-api
+    name: red_whale_backend
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt

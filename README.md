@@ -16,14 +16,14 @@ FastAPI backend for **Red Whale** with **user-local-timezone daily task unlocks*
    ```
 
 ### Step B — Copy Your Firebase Credentials as Base64
-Run this on your Mac inside `redwhale-backend-main/`:
+Run this on your Mac inside `red_whale_backend/`:
 ```bash
 base64 -i config/auth/firebase_credentials.json | tr -d '\n' | pbcopy
 ```
 *(Notice `config/auth/firebase_credentials.json` is `.gitignore`d so your private key is never pushed to GitHub!)*
 
 ### Step C — Deploy on Render
-1. Push `redwhale-backend-main` to a GitHub repo.
+1. Push `red_whale_backend` (`https://github.com/Vedp813/red_whale_backend`) to GitHub.
 2. Go to https://dashboard.render.com → **New + → Web Service** → connect your GitHub repo.
    - **Runtime**: `Python 3`
    - **Build Command**: `pip install -r requirements.txt`
@@ -52,7 +52,7 @@ base64 -i config/auth/firebase_credentials.json | tr -d '\n' | pbcopy
 
 1. Update `RedWhale/red_whale/lib/config.dart` with your Render URL:
    ```dart
-   const String defaultBaseUrl = 'https://<your-service>.onrender.com/api/v1';
+   const String defaultBaseUrl = 'https://red-whale-backend.onrender.com/api/v1';
    ```
 2. Make sure your APK signing key's **SHA-1** fingerprint is added in **Firebase Console → Project Settings (`redwhale-backend`) → Android app (`com.redwhale.app`)** so Google Sign-In works on every Android phone, and download the updated `android/app/google-services.json`.
 3. Build the release APK:
