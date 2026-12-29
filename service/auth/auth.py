@@ -1,23 +1,95 @@
+from __future__ import annotations
+
 import base64
+import hashlib
+import hmac
 import json
 import os
 import subprocess
 import tempfile
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
-from fastapi import Header, HTTPException, status
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 GOOGLE_CERTS_URL = (
     "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
 )
+EMAIL_JWT_ISSUER = "redwhale-email-auth"
+EMAIL_JWT_TTL_SECONDS = 30 * 24 * 3600  # 30 days
+
 _cached_certs: Dict[str, str] = {}
 _cached_certs_expiry: float = 0.0
+
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def _b64url_decode(segment: str) -> bytes:
     padding = "=" * (-len(segment) % 4)
     return base64.urlsafe_b64decode(segment + padding)
+
+
+def get_jwt_signing_secret() -> bytes:
+    """Resolves a strong HMAC-SHA256 secret for first-party Email Auth & signed upload URLs."""
+    explicit = (os.getenv("JWT_SECRET") or "").strip()
+    if explicit:
+        return explicit.encode("utf-8")
+
+    fb_creds = (os.getenv("FIREBASE_CREDENTIALS_JSON") or "").strip()
+    if fb_creds:
+        return hashlib.sha256(f"redwhale-v2-jwt:{fb_creds}".encode("utf-8")).digest()
+
+    mongo_uri = (os.getenv("MONGODB_URI") or "").strip()
+    if mongo_uri and mongo_uri.lower() != "memory":
+        return hashlib.sha256(f"redwhale-v2-jwt:{mongo_uri}".encode("utf-8")).digest()
+
+    return b"redwhale-dev-only-hmac-secret-do-not-use-in-prod-32b"
+
+
+def create_email_jwt(uid: str, email: str) -> str:
+    """Mints an HS256 JWT for Email/Password authenticated users without requiring C extensions."""
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "iss": EMAIL_JWT_ISSUER,
+        "sub": uid,
+        "uid": uid,
+        "email": email,
+        "auth_provider": "email",
+        "iat": now,
+        "exp": now + EMAIL_JWT_TTL_SECONDS,
+    }
+    h_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    p_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+    sig = hmac.new(get_jwt_signing_secret(), signing_input, hashlib.sha256).digest()
+    return f"{h_b64}.{p_b64}.{_b64url_encode(sig)}"
+
+
+def _verify_email_jwt(token: str) -> Dict[str, Any]:
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise ValueError("Malformed JWT")
+    signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+    expected_sig = hmac.new(get_jwt_signing_secret(), signing_input, hashlib.sha256).digest()
+    actual_sig = _b64url_decode(parts[2])
+    if not hmac.compare_digest(expected_sig, actual_sig):
+        raise ValueError("Invalid JWT signature")
+
+    payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+    if payload.get("iss") != EMAIL_JWT_ISSUER:
+        raise ValueError("Invalid JWT issuer")
+    now = int(time.time())
+    if int(payload.get("exp", 0)) <= now:
+        raise ValueError("Token has expired")
+    if not payload.get("uid"):
+        raise ValueError("Missing token UID")
+    return payload
 
 
 def _fetch_google_cert_pem(kid: str) -> str:
@@ -115,41 +187,76 @@ def _verify_via_google_x509(token: str) -> Dict[str, Any]:
     return decoded
 
 
-def verify_firebase_token(
-    authorization: str = Header(..., alias="Authorization"),
-) -> Dict[str, Any]:
-    """
-    Verify the Firebase ID token passed in the Authorization header ('Bearer <token>').
-    Uses firebase_admin on Render; falls back to Google x509 public-cert verification locally.
-    """
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authorization header format. Expected 'Bearer <token>'.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    token = authorization.split(" ", 1)[1].strip()
+def decode_bearer_token(token: str) -> Dict[str, Any]:
+    """Decodes and validates either a first-party HS256 Email JWT or a Firebase RS256 ID token."""
+    cleaned = (token or "").strip()
+    if not cleaned:
+        raise ValueError("Missing bearer token")
+
+    parts = cleaned.split(".")
+    if len(parts) != 3:
+        raise ValueError("Malformed JWT")
+
+    try:
+        header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("Malformed JWT header") from exc
+
+    if header.get("alg") == "HS256":
+        return _verify_email_jwt(cleaned)
 
     try:
         import firebase_admin
         from firebase_admin import auth as firebase_auth
 
         if firebase_admin._apps:
-            return firebase_auth.verify_id_token(token)
+            decoded = firebase_auth.verify_id_token(cleaned)
+            decoded["uid"] = decoded.get("uid") or decoded.get("user_id") or decoded.get("sub")
+            return decoded
     except ImportError:
         pass
-    except Exception as exc:
+
+    return _verify_via_google_x509(cleaned)
+
+
+def verify_auth_token(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> Dict[str, Any]:
+    """
+    FastAPI HTTPBearer dependency returning 401 Unauthorized (never 422) on missing or invalid tokens.
+    """
+    if credentials is None or credentials.scheme.lower() != "bearer" or not credentials.credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid or expired Firebase ID token: {exc}",
+            detail="Missing or invalid Bearer authentication credentials.",
             headers={"WWW-Authenticate": "Bearer"},
-        ) from exc
+        )
 
     try:
-        return _verify_via_google_x509(token)
-    except Exception as exc:
+        return decode_bearer_token(credentials.credentials)
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Could not validate Firebase credentials: {exc}",
+            detail="Invalid or expired authentication token.",
             headers={"WWW-Authenticate": "Bearer"},
-        ) from exc
+        )
+
+
+def optional_auth_token(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> Optional[Dict[str, Any]]:
+    """Optional Bearer auth for public/edge-cached endpoints such as GET /api/v1/task/today."""
+    if credentials is None or credentials.scheme.lower() != "bearer" or not credentials.credentials:
+        return None
+    try:
+        return decode_bearer_token(credentials.credentials)
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+# Backward-compatible alias
+verify_firebase_token = verify_auth_token

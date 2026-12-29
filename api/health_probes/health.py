@@ -1,21 +1,16 @@
 """
-Health probe endpoints for Render / Docker / uptime monitors.
-Supports both /health and /health/ without rate-limiting so platform health checks never receive 429.
+Minimal sanitized health probe endpoint for Render / Docker / uptime monitors.
+Never leaks database driver names, stack traces, or internal environment details.
 """
 
-from fastapi import APIRouter
+from __future__ import annotations
 
-from config.db.mongo_db import USING_MONGODB
+from fastapi import APIRouter
 
 health_probe_router = APIRouter()
 
 
 @health_probe_router.get("", status_code=200)
 @health_probe_router.get("/", status_code=200, include_in_schema=False)
-async def health_probe():
-    return {
-        "status": "healthy",
-        "detail": "all is well",
-        "database": "mongodb" if USING_MONGODB else "in_memory",
-        "message": "Redwhale's backend is running chakachak",
-    }
+async def health_probe() -> dict[str, str]:
+    return {"status": "ok"}

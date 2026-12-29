@@ -1,147 +1,118 @@
 from __future__ import annotations
 
-import asyncio
-import io
-import os
 import uuid
-from datetime import datetime, UTC
+from datetime import UTC, date, datetime
 from typing import Any, Dict, List, Optional
 
-from fastapi import HTTPException, UploadFile
+from fastapi import HTTPException, UploadFile, status
 
 from common.enums.task_status import TaskStatus
-from common.task_list import TASK_LIST
+from common.helper_functions.image_sanitizer import (
+    MAX_UPLOAD_BYTES,
+    InvalidMediaError,
+    validate_and_strip_image_metadata,
+)
+from common.task_list import TASK_LIST, quest_for_local_date
+from config.db.mongo_db import DuplicateKeyError
 from config.db.mongo_task_submission_collection import task_submission_collection
 from config.db.mongo_users_collection import users_collection
 from config.log.logger import logger
-from config.minio.minio_client import minio_client
 from service.auth.login import (
     handle_user_login_and_registration,
-    resolve_user_local_date,
     sync_user_daily_state,
 )
-
-MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
-TupleResult = tuple[Optional[str], Optional[tuple[str, str, str]]]
-
-
-def _upload_to_minio_sync(bucket: str, object_name: str, data: bytes, content_type: str) -> None:
-    minio_client.put_object(
-        bucket,
-        object_name,
-        data=io.BytesIO(data),
-        length=len(data),
-        content_type=content_type,
-    )
-
-
-def _remove_from_minio_sync(bucket: str, object_name: str) -> None:
-    minio_client.remove_object(bucket, object_name)
+from service.auth.timezone_utils import (
+    ensure_utc,
+    evaluate_streak_transition,
+    resolve_verified_local_date,
+)
+from service.media.media_service import (
+    build_signed_media_view_url,
+    persist_sanitized_media_bytes,
+    verify_user_media_key_on_submit,
+)
+from service.wave.wave_service import (
+    get_global_wave_pulse,
+    record_wave_completion_and_reflection,
+)
 
 
-def _upload_to_firebase_sync(object_name: str, data: bytes, content_type: str) -> str:
-    from firebase_admin import storage as firebase_storage
-
-    bucket = firebase_storage.bucket()
-    blob = bucket.blob(f"task_submissions/{object_name}")
-    blob.upload_from_string(data, content_type=content_type)
-    return blob.name
-
-
-def _remove_from_firebase_sync(blob_path: str) -> None:
-    from firebase_admin import storage as firebase_storage
-
-    bucket = firebase_storage.bucket()
-    bucket.blob(blob_path).delete()
+def _parse_iso_date_strict(raw: str) -> date:
+    try:
+        return date.fromisoformat(raw.strip())
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid quest_date format. Expected YYYY-MM-DD.",
+        )
 
 
-async def _store_optional_image(
-    uid: str,
-    image: Optional[UploadFile],
-) -> TupleResult:
-    """Uploads optional image to MinIO (if configured) or Firebase Storage (if available)."""
+async def _sanitize_and_store_upload_file(uid: str, image: Optional[UploadFile]) -> Optional[str]:
+    """Sanitizes optional direct UploadFile (for Python unit tests / fallback) with <=5 MB cap & EXIF stripping."""
     if image is None or not image.filename:
-        return None, None
+        return None
 
-    image_bytes = await image.read()
-    if not image_bytes:
-        return None, None
-
-    if len(image_bytes) > MAX_IMAGE_BYTES:
-        raise HTTPException(status_code=413, detail="Image too large (maximum 10 MB).")
-
-    safe_filename = os.path.basename(image.filename) or "upload.jpg"
-    object_name = f"{uid}_{uuid.uuid4().hex}_{safe_filename}"
-    content_type = image.content_type or "image/jpeg"
-    minio_bucket = (os.getenv("MINIO_BUCKET") or "").strip()
-
-    if minio_client is not None and minio_bucket:
-        try:
-            await asyncio.to_thread(
-                _upload_to_minio_sync,
-                minio_bucket,
-                object_name,
-                image_bytes,
-                content_type,
-            )
-            return object_name, ("minio", minio_bucket, object_name)
-        except Exception:
-            logger.exception("MinIO image upload failed")
-            raise HTTPException(status_code=500, detail="Image upload failed")
+    raw_bytes = await image.read(MAX_UPLOAD_BYTES + 1)
+    if not raw_bytes:
+        return None
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Image exceeds 5 MB maximum upload limit.",
+        )
 
     try:
-        import firebase_admin
+        sanitized_bytes, verified_mime = validate_and_strip_image_metadata(raw_bytes)
+    except InvalidMediaError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-        has_firebase_app = bool(firebase_admin._apps)
-    except ImportError:
-        has_firebase_app = False
-
-    if has_firebase_app:
-        try:
-            blob_path = await asyncio.to_thread(
-                _upload_to_firebase_sync,
-                object_name,
-                image_bytes,
-                content_type,
-            )
-            return blob_path, ("firebase", "", blob_path)
-        except Exception as exc:
-            logger.warning(
-                f"Firebase Storage not enabled or unreachable ({exc}); "
-                "proceeding with task completion record in MongoDB."
-            )
-
-    return object_name, None
-
-
-async def _cleanup_uploaded_image(cleanup_info: Optional[tuple[str, str, str]]) -> None:
-    if not cleanup_info:
-        return
-    backend_kind, bucket_name, obj_path = cleanup_info
-    try:
-        if backend_kind == "minio" and minio_client is not None:
-            await asyncio.to_thread(_remove_from_minio_sync, bucket_name, obj_path)
-        elif backend_kind == "firebase":
-            await asyncio.to_thread(_remove_from_firebase_sync, obj_path)
-    except Exception as exc:
-        logger.warning(f"Failed to clean up orphaned image {obj_path}: {exc}")
+    ext = "webp" if verified_mime == "image/webp" else ("png" if verified_mime == "image/png" else "jpg")
+    generated_key = f"waves/{uid}/{uuid.uuid4().hex}.{ext}"
+    await persist_sanitized_media_bytes(
+        uid=uid,
+        media_key=generated_key,
+        sanitized_bytes=sanitized_bytes,
+        verified_mime=verified_mime,
+    )
+    return generated_key
 
 
 async def submit_task_service(
     user_data: Dict[str, Any],
     msg: str = "",
     image: Optional[UploadFile] = None,
+    media_key: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+    quest_date: Optional[str] = None,
+    used_gentle_swap: bool = False,
+    gentle_reason: Optional[str] = None,
+    share_anonymously: bool = True,
     tz_offset_minutes: Optional[int] = None,
     tz_name: Optional[str] = None,
     now_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     uid = user_data["uid"]
-    now = now_utc or datetime.now(UTC)
-    local_today = resolve_user_local_date(
-        tz_offset_minutes=tz_offset_minutes,
+    now = ensure_utc(now_utc or datetime.now(UTC))
+    local_today, canonical_tz = resolve_verified_local_date(
         tz_name=tz_name,
+        tz_offset_minutes=tz_offset_minutes,
         now_utc=now,
     )
+
+    effective_date = _parse_iso_date_strict(quest_date) if quest_date else local_today
+    if effective_date > local_today:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot submit a future daily quest ahead of local midnight.",
+        )
+    if (local_today - effective_date).days > 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Offline submission grace window has expired for that quest date.",
+        )
+
+    effective_iso = effective_date.isoformat()
+    cleaned_idem = (idempotency_key or "").strip() or None
 
     user = await users_collection.find_one({"uid": uid}, {"_id": 0})
     if not user:
@@ -155,72 +126,149 @@ async def submit_task_service(
         user, rollover_payload = sync_user_daily_state(
             user,
             local_today=local_today,
-            tz_offset_minutes=tz_offset_minutes,
+            now_utc=now,
         )
         if rollover_payload:
             await users_collection.update_one({"uid": uid}, {"$set": rollover_payload})
 
-    if user["cur_task_status"] == TaskStatus.DONE.value:
+    # 1. Check idempotent replay by idempotency_key first (safe offline queue retry)
+    if cleaned_idem:
+        existing_by_idem = await task_submission_collection.find_one(
+            {"idempotency_key": cleaned_idem},
+            {"_id": 0},
+        )
+        if existing_by_idem:
+            if existing_by_idem.get("uid") != uid:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Idempotency key collision.")
+            pulse = await get_global_wave_pulse(local_date_override=effective_date)
+            return {
+                "status": "success",
+                "idempotent_replay": True,
+                "fish_coins": int(user.get("fish_coins", 0)),
+                "cur_streak": int(user.get("cur_streak", 0)),
+                "streak": int(user.get("cur_streak", 0)),
+                "max_streak": int(user.get("max_streak", 0)),
+                "buoy_shields": int(user.get("buoy_shields", 0)),
+                "used_buoy_shield": False,
+                "cur_task_id": int(user.get("cur_task_id", 0)),
+                "cur_task_status": user.get("cur_task_status", TaskStatus.DONE.value),
+                "quest_date": effective_iso,
+                "global_wave_pulse": pulse,
+            }
+
+    # 2. Reject non-idempotent duplicate submission on the same calendar date
+    existing_same_day = await task_submission_collection.find_one(
+        {"uid": uid, "local_date": effective_iso},
+        {"_id": 0},
+    )
+    if existing_same_day is not None or (
+        effective_date == local_today and user.get("cur_task_status") == TaskStatus.DONE.value
+    ):
         raise HTTPException(
-            status_code=400,
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail="You have already completed today's task. Come back tomorrow!",
         )
 
-    image_name, cleanup_info = await _store_optional_image(uid, image)
-    task_id = int(user["cur_task_id"])
-    cleaned_msg = (msg or "").strip()
+    # 3. Evaluate anti-cheat timezone streak transition, 14h cooldown, 36h travel grace & Buoy Shield
+    raw_prev_date = user.get("last_completed_local_date")
+    prev_local_date = date.fromisoformat(raw_prev_date) if isinstance(raw_prev_date, str) and raw_prev_date else None
+    raw_prev_utc = user.get("last_completed_at_utc")
+    prev_submitted_utc = ensure_utc(raw_prev_utc) if raw_prev_utc is not None else None
+
+    new_cur_streak, remaining_shields, used_shield = evaluate_streak_transition(
+        prev_local_date=prev_local_date,
+        prev_submitted_utc=prev_submitted_utc,
+        new_local_date=effective_date,
+        now_utc=now,
+        current_streak=int(user.get("cur_streak", 0)),
+        buoy_shields=int(user.get("buoy_shields", 0)),
+    )
+
+    # 4. Validate pre-signed media_key ownership & EXIF sanitization (or sanitize direct test UploadFile)
+    verified_media_key = await verify_user_media_key_on_submit(uid, media_key)
+    if verified_media_key is None and image is not None:
+        verified_media_key = await _sanitize_and_store_upload_file(uid, image)
+
+    quest_entry = quest_for_local_date(effective_date)
+    task_id = int(quest_entry["task_id"])
+    chosen_task_text = quest_entry["gentle_task"] if used_gentle_swap else quest_entry["task"]
+    cleaned_msg = (msg or "").strip()[:1000]
+    final_idem = cleaned_idem or f"sub-{uid}-{effective_iso}"
 
     try:
-        await task_submission_collection.insert_one({
-            "uid": uid,
-            "task_id": task_id,
-            "task": TASK_LIST.get(task_id, ""),
-            "image_name": image_name,
-            "details": cleaned_msg,
-            "local_date": local_today.isoformat(),
-            "created_at": now,
-        })
-
-        new_cur_streak = int(user.get("cur_streak", 0)) + 1
-        new_max_streak = max(new_cur_streak, int(user.get("max_streak", 0)))
-        new_fish_coins = int(user.get("fish_coins", 0)) + 1
-
-        result = await users_collection.update_one(
+        await task_submission_collection.insert_one(
             {
                 "uid": uid,
-                "cur_task_status": TaskStatus.NOT_DONE.value,
-            },
+                "task_id": task_id,
+                "task": chosen_task_text,
+                "used_gentle_swap": bool(used_gentle_swap),
+                "gentle_reason": (gentle_reason or "").strip()[:64] or None,
+                "image_name": verified_media_key,
+                "media_key": verified_media_key,
+                "details": cleaned_msg,
+                "local_date": effective_iso,
+                "timezone": canonical_tz,
+                "idempotency_key": final_idem,
+                "created_at": now,
+            }
+        )
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You have already completed today's task. Come back tomorrow!",
+        )
+
+    new_max_streak = max(new_cur_streak, int(user.get("max_streak", 0)))
+    new_fish_coins = int(user.get("fish_coins", 0)) + 1
+    is_today = effective_date == local_today
+    new_status = TaskStatus.DONE.value if is_today else user.get("cur_task_status", TaskStatus.NOT_DONE.value)
+
+    try:
+        await users_collection.update_one(
+            {"uid": uid},
             {
                 "$set": {
-                    "cur_task_status": TaskStatus.DONE.value,
+                    "cur_task_status": new_status,
                     "cur_streak": new_cur_streak,
                     "max_streak": new_max_streak,
+                    "buoy_shields": remaining_shields,
                     "cur_task_local_date": local_today.isoformat(),
-                    "last_completed_local_date": local_today.isoformat(),
+                    "last_completed_local_date": effective_iso,
+                    "last_completed_at_utc": now,
+                    "last_timezone": canonical_tz,
                 },
                 "$inc": {"fish_coins": 1},
             },
         )
 
-        if result.modified_count != 1:
-            raise RuntimeError("Concurrent submission detected or user state changed.")
+        await record_wave_completion_and_reflection(
+            uid=uid,
+            local_today=effective_date,
+            reflection_note=cleaned_msg,
+            share_anonymously=share_anonymously,
+            now_utc=now,
+        )
+        pulse = await get_global_wave_pulse(local_date_override=effective_date)
 
         return {
             "status": "success",
+            "idempotent_replay": False,
             "fish_coins": new_fish_coins,
             "cur_streak": new_cur_streak,
             "streak": new_cur_streak,
             "max_streak": new_max_streak,
-            "cur_task_id": task_id,
-            "cur_task_status": TaskStatus.DONE.value,
+            "buoy_shields": remaining_shields,
+            "used_buoy_shield": used_shield,
+            "cur_task_id": int(user.get("cur_task_id", task_id)),
+            "cur_task_status": new_status,
+            "quest_date": effective_iso,
+            "used_gentle_swap": bool(used_gentle_swap),
+            "global_wave_pulse": pulse,
         }
-
     except HTTPException:
-        await _cleanup_uploaded_image(cleanup_info)
         raise
     except Exception:
-        logger.exception("Task submission failed, reverting image if uploaded")
-        await _cleanup_uploaded_image(cleanup_info)
+        logger.exception("Task submission failed")
         raise HTTPException(status_code=500, detail="Task submission failed")
 
 
@@ -228,39 +276,61 @@ async def get_user_task_history(
     user_data: Dict[str, Any],
     tz_offset_minutes: Optional[int] = None,
     tz_name: Optional[str] = None,
+    cursor: Optional[str] = None,
+    limit: int = 20,
 ) -> Dict[str, Any]:
-    """Returns today's active task + the user's completed submission history in 1 request."""
+    """Returns today's active quest pair + cursor-paginated submission history."""
+    safe_limit = max(1, min(50, int(limit)))
     user = await handle_user_login_and_registration(
         user_data,
         tz_offset_minutes=tz_offset_minutes,
         tz_name=tz_name,
     )
     uid = user["uid"]
-    cur_task_id = int(user.get("cur_task_id", 0))
+    local_iso = user.get("cur_task_local_date") or datetime.now(UTC).date().isoformat()
+    today_quest = quest_for_local_date(date.fromisoformat(local_iso))
+
+    query: Dict[str, Any] = {"uid": uid}
+    if cursor and cursor.strip():
+        query["local_date"] = {"$lt": cursor.strip()}
 
     raw_submissions: List[Dict[str, Any]] = await (
-        task_submission_collection.find({"uid": uid}, {"_id": 0})
-        .sort("created_at", -1)
-        .limit(100)
-        .to_list(length=100)
+        task_submission_collection.find(query, {"_id": 0})
+        .sort("local_date", -1)
+        .limit(safe_limit + 1)
+        .to_list(length=safe_limit + 1)
     )
 
-    submissions = []
-    for item in raw_submissions:
+    has_more = len(raw_submissions) > safe_limit
+    page_docs = raw_submissions[:safe_limit]
+
+    submissions: List[Dict[str, Any]] = []
+    for item in page_docs:
         tid = int(item.get("task_id", 0))
-        submissions.append({
-            "task_id": tid,
-            "task": item.get("task") or TASK_LIST.get(tid, ""),
-            "details": item.get("details") or "",
-            "has_image": bool(item.get("image_name")),
-            "local_date": item.get("local_date"),
-            "created_at": item.get("created_at"),
-        })
+        m_key = item.get("media_key") or item.get("image_name")
+        signed_url = await build_signed_media_view_url(m_key)
+        submissions.append(
+            {
+                "task_id": tid,
+                "task": item.get("task") or TASK_LIST.get(tid, ""),
+                "details": item.get("details") or "",
+                "used_gentle_swap": bool(item.get("used_gentle_swap", False)),
+                "has_image": bool(m_key),
+                "image_url": signed_url,
+                "local_date": item.get("local_date"),
+                "created_at": item.get("created_at"),
+            }
+        )
+
+    next_cursor = submissions[-1]["local_date"] if (has_more and submissions) else None
 
     return {
-        "cur_task_id": cur_task_id,
-        "cur_task": TASK_LIST.get(cur_task_id, ""),
+        "cur_task_id": int(today_quest["task_id"]),
+        "cur_task": today_quest["task"],
+        "cur_gentle_task": today_quest["gentle_task"],
         "cur_task_status": user.get("cur_task_status", TaskStatus.NOT_DONE.value),
-        "cur_task_local_date": user.get("cur_task_local_date"),
+        "cur_task_local_date": local_iso,
         "submissions": submissions,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
     }
