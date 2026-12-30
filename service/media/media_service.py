@@ -1,19 +1,15 @@
 """
-2-Step Pre-Signed Direct Media Upload & EXIF-Stripping Storage Pipeline (v2.0):
-  1. `create_presigned_upload_slot`: validates `content_type` (`image/webp|jpeg|png`) & `content_length <= 5 MB`,
-     returns a 5-minute Cloudflare R2 / S3 pre-signed `PUT` URL (or HMAC-signed direct `PUT` URL when R2 is unset).
-  2. `receive_direct_put_upload`: streams up to 5 MB max (aborting immediately on >5 MB to protect worker RAM),
-     verifies magic bytes, strips all EXIF/GPS/XMP/IPTC metadata, and persists sanitized bytes.
-  3. `verify_user_media_key_on_submit`: verifies ownership & ensures R2-uploaded objects are EXIF-sanitized.
-  4. `purge_all_user_media`: deletes every R2 / MinIO / Firebase Storage object for a deleted account.
+2-Step Pre-Signed Direct Media Upload & EXIF-Stripping Storage Pipeline (v2.0)
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import io
+import os
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -46,7 +42,7 @@ def _sign_direct_upload_params(media_key: str, content_type: str, max_bytes: int
     return hmac.new(get_jwt_signing_secret(), msg, hashlib.sha256).hexdigest()
 
 
-def _sign_direct_read_params(media_key: str, exp: int) -> str:
+def _sign_direct_view_params(media_key: str, exp: int) -> str:
     msg = f"GET:{media_key}:{exp}".encode("utf-8")
     return hmac.new(get_jwt_signing_secret(), msg, hashlib.sha256).hexdigest()
 
@@ -128,6 +124,7 @@ async def create_presigned_upload_slot(
     exp_ts = int(time.time()) + PRESIGN_TTL_SECONDS
     now_utc = datetime.now(UTC)
 
+    clean_base = base_url.rstrip("/")
     storage_driver = "direct"
     if minio_client is not None and OBJECT_STORAGE_BUCKET:
         try:
@@ -139,7 +136,6 @@ async def create_presigned_upload_slot(
 
     if storage_driver == "direct":
         sig = _sign_direct_upload_params(media_key, content_type, content_length, exp_ts)
-        clean_base = base_url.rstrip("/")
         encoded_key = quote(media_key, safe="/")
         upload_url = (
             f"{clean_base}/api/v1/media/direct/{encoded_key}"
@@ -153,6 +149,7 @@ async def create_presigned_upload_slot(
             "content_type": content_type,
             "max_bytes": content_length,
             "storage_driver": storage_driver,
+            "public_base_url": clean_base,
             "status": "pending",
             "sanitized": False,
             "expires_at_epoch": exp_ts,
@@ -185,15 +182,22 @@ async def receive_direct_put_upload(
     if max_bytes <= 0 or max_bytes > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Exceeds 5 MB upload cap.")
 
+    if not sig or not sig.isascii():
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid upload URL signature.")
+
     expected_sig = _sign_direct_upload_params(media_key, ct, max_bytes, exp)
-    if not hmac.compare_digest(expected_sig, sig):
+    if not hmac.compare_digest(expected_sig.encode("ascii"), sig.encode("ascii")):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid upload URL signature.")
 
     slot = await media_uploads_collection.find_one({"media_key": media_key}, {"_id": 0})
     if not slot:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Upload slot not found.")
+    if slot.get("status") != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Upload slot has already been finalized and cannot be overwritten.",
+        )
 
-    # Stream request chunks with strict upper cap so huge payloads are aborted immediately
     buf = bytearray()
     cap = min(max_bytes, MAX_UPLOAD_BYTES)
     async for chunk in request.stream():
@@ -208,6 +212,12 @@ async def receive_direct_put_upload(
         sanitized_bytes, verified_mime = validate_and_strip_image_metadata(bytes(buf))
     except InvalidMediaError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    if verified_mime != ct:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded media format does not match declared Content-Type.",
+        )
 
     return await persist_sanitized_media_bytes(
         uid=slot["uid"],
@@ -254,20 +264,23 @@ async def persist_sanitized_media_bytes(
         except Exception:
             pass
 
+    update_fields: Dict[str, Any] = {
+        "uid": uid,
+        "status": "verified",
+        "sanitized": True,
+        "verified_mime": verified_mime,
+        "sanitized_size": len(sanitized_bytes),
+        "storage_driver": backend_driver,
+        "storage_ref": storage_ref,
+        "verified_at": datetime.now(UTC),
+    }
+    if backend_driver == "metadata_verified":
+        update_fields["storage_driver"] = "mongo_inline"
+        update_fields["inline_b64"] = base64.b64encode(sanitized_bytes).decode("ascii")
+
     await media_uploads_collection.update_one(
         {"media_key": media_key},
-        {
-            "$set": {
-                "uid": uid,
-                "status": "verified",
-                "sanitized": True,
-                "verified_mime": verified_mime,
-                "sanitized_size": len(sanitized_bytes),
-                "storage_driver": backend_driver,
-                "storage_ref": storage_ref,
-                "verified_at": datetime.now(UTC),
-            }
-        },
+        {"$set": update_fields},
         upsert=True,
     )
 
@@ -295,7 +308,11 @@ async def verify_user_media_key_on_submit(uid: str, media_key: Optional[str]) ->
             detail="Invalid or unauthorized media_key.",
         )
 
-    if slot.get("status") == "verified" and slot.get("sanitized"):
+    if slot.get("status") in ("verified", "committed") and slot.get("sanitized"):
+        await media_uploads_collection.update_one(
+            {"media_key": cleaned},
+            {"$set": {"status": "committed"}},
+        )
         return cleaned
 
     if slot.get("storage_driver") == "r2" and minio_client is not None and OBJECT_STORAGE_BUCKET:
@@ -313,7 +330,7 @@ async def verify_user_media_key_on_submit(uid: str, media_key: Optional[str]) ->
                 {"media_key": cleaned},
                 {
                     "$set": {
-                        "status": "verified",
+                        "status": "committed",
                         "sanitized": True,
                         "verified_mime": verified_mime,
                         "sanitized_size": len(sanitized_bytes),
@@ -338,8 +355,41 @@ async def build_signed_media_view_url(media_key: Optional[str]) -> Optional[str]
         try:
             return await asyncio.to_thread(_presign_r2_get_sync, OBJECT_STORAGE_BUCKET, media_key)
         except Exception:
-            return None
-    return None
+            pass
+
+    slot = await media_uploads_collection.find_one({"media_key": media_key}, {"_id": 0})
+    if not slot or not slot.get("inline_b64"):
+        return None
+
+    public_base = (
+        (os.getenv("API_PUBLIC_BASE_URL") or "").strip()
+        or str(slot.get("public_base_url") or "").strip()
+        or "http://127.0.0.1:8000"
+    ).rstrip("/")
+    exp_ts = int(time.time()) + 900  # 15-minute short-lived signed view URL
+    sig = _sign_direct_view_params(media_key, exp_ts)
+    encoded_key = quote(media_key, safe="/")
+    return f"{public_base}/api/v1/media/view/{encoded_key}?exp={exp_ts}&sig={sig}"
+
+
+async def serve_signed_inline_media(media_key: str, exp: int, sig: str) -> tuple[bytes, str]:
+    now_epoch = int(time.time())
+    if exp < now_epoch:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Signed media URL has expired.")
+    if not sig or not sig.isascii():
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid media URL signature.")
+
+    expected_sig = _sign_direct_view_params(media_key, exp)
+    if not hmac.compare_digest(expected_sig.encode("ascii"), sig.encode("ascii")):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid media URL signature.")
+
+    slot = await media_uploads_collection.find_one({"media_key": media_key}, {"_id": 0})
+    if not slot or not slot.get("inline_b64"):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found.")
+
+    raw_bytes = base64.b64decode(slot["inline_b64"])
+    mime = str(slot.get("verified_mime") or "image/jpeg")
+    return raw_bytes, mime
 
 
 async def purge_all_user_media(uid: str) -> int:

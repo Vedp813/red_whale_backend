@@ -13,10 +13,11 @@ from fastapi import HTTPException, status
 from common.enums.task_status import TaskStatus
 from common.helper_functions.moderation import is_safe_anonymous_reflection
 from common.task_list import quest_for_local_date
-from config.db.mongo_db import DuplicateKeyError
+from config.db.mongo_db import is_duplicate_key_error
 from config.db.mongo_task_submission_collection import task_submission_collection
 from config.db.mongo_users_collection import users_collection
 from config.db.mongo_wave_collections import (
+    deleted_accounts_collection,
     media_uploads_collection,
     reflections_collection,
     wave_counters_collection,
@@ -28,8 +29,9 @@ from service.auth.timezone_utils import (
     ensure_utc,
     resolve_verified_local_date,
 )
+from service.wave.wave_service import record_wave_completion_and_reflection
 
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s.]+\.[^@\s]{2,}$")
 _PBKDF2_ITERATIONS = 200_000
 
 
@@ -96,7 +98,6 @@ def sync_user_daily_state(
     cur_streak = int(existing_user.get("cur_streak", 0))
     buoy_shields = int(existing_user.get("buoy_shields", 0))
 
-    # Backfill legacy v1.0 users who had cur_task_status == DONE without last_completed_local_date
     if last_completed_date is None and existing_user.get("cur_task_status") == TaskStatus.DONE.value:
         legacy_assigned = _parse_iso_date(existing_user.get("cur_task_local_date"))
         if legacy_assigned is not None:
@@ -154,12 +155,17 @@ async def _apply_optional_guest_merge(
     guest_merge: Optional[Dict[str, Any]],
     local_today: date,
     now_utc: datetime,
+    allow_merge: bool,
 ) -> Dict[str, Any]:
     """
-    Idempotently merges a Guest user's first local quest completion when they create/sign into an account,
-    so their hard-earned first +1 Fish Coin and 1-Day Streak are preserved forever!
+    Idempotently merges a Guest user's very first local quest completion ONLY onto an account
+    with zero prior wave completions (blocking timezone-flip or Day-2+ login coin farming!).
     """
-    if not guest_merge:
+    if not guest_merge or not allow_merge:
+        return user_doc
+
+    # Anti-cheat invariant: existing users with any prior completed wave cannot farm coins via guest_merge!
+    if user_doc.get("last_completed_local_date") is not None or int(user_doc.get("fish_coins", 0)) > 0:
         return user_doc
 
     uid = user_doc["uid"]
@@ -182,7 +188,11 @@ async def _apply_optional_guest_merge(
     used_gentle = bool(guest_merge.get("used_gentle_swap", False))
     chosen_task = quest["gentle_task"] if used_gentle else quest["task"]
     note = str(guest_merge.get("reflection_note") or "").strip()[:500]
-    idem_key = str(guest_merge.get("idempotency_key") or f"guest-merge-{uid}-{today_iso}").strip()
+    share_anon = guest_merge.get("share_anonymously") is not False
+
+    # Strip whitespace BEFORE fallback & namespace with uid so cross-user collisions are impossible
+    raw_idem = str(guest_merge.get("idempotency_key") or "").strip()
+    idem_key = f"{uid}:{raw_idem}" if raw_idem else f"guest-merge-{uid}-{today_iso}"
 
     try:
         await task_submission_collection.insert_one(
@@ -200,18 +210,16 @@ async def _apply_optional_guest_merge(
                 "created_at": now_utc,
             }
         )
-    except DuplicateKeyError:
-        return user_doc
-
-    new_streak = max(1, int(user_doc.get("cur_streak", 0)) + 1)
-    new_max = max(new_streak, int(user_doc.get("max_streak", 0)))
-    new_coins = int(user_doc.get("fish_coins", 0)) + 1
+    except Exception as exc:
+        if is_duplicate_key_error(exc):
+            return user_doc
+        raise
 
     patch = {
         "cur_task_status": TaskStatus.DONE.value,
-        "cur_streak": new_streak,
-        "max_streak": new_max,
-        "fish_coins": new_coins,
+        "cur_streak": 1,
+        "max_streak": max(1, int(user_doc.get("max_streak", 0))),
+        "fish_coins": 1,
         "cur_task_local_date": today_iso,
         "last_completed_local_date": today_iso,
         "last_completed_at_utc": now_utc,
@@ -219,26 +227,13 @@ async def _apply_optional_guest_merge(
     await users_collection.update_one({"uid": uid}, {"$set": patch})
     user_doc.update(patch)
 
-    await wave_counters_collection.update_one(
-        {"local_date": today_iso},
-        {"$inc": {"completed_count": 1}},
-        upsert=True,
+    await record_wave_completion_and_reflection(
+        uid=uid,
+        local_today=local_today,
+        reflection_note=note,
+        share_anonymously=share_anon,
+        now_utc=now_utc,
     )
-
-    is_safe, clean_reflection = is_safe_anonymous_reflection(note)
-    if is_safe:
-        await reflections_collection.insert_one(
-            {
-                "reflection_id": uuid.uuid4().hex[:16],
-                "local_date": today_iso,
-                "uid_hash": hashlib.sha256(uid.encode("utf-8")).hexdigest()[:16],
-                "text": clean_reflection,
-                "ripples_count": 1,
-                "reports_count": 0,
-                "moderation_status": "approved",
-                "created_at": now_utc,
-            }
-        )
 
     return user_doc
 
@@ -255,6 +250,18 @@ async def handle_user_login_and_registration(
         logger.error("Auth token missing UID.")
         raise ValueError("Invalid token: UID is missing.")
 
+    # Reject pre-deletion JWTs so deleted accounts are never resurrected as zombie accounts
+    tombstone = await deleted_accounts_collection.find_one({"uid": uid}, {"_id": 0})
+    if tombstone is not None:
+        if user_data.get("auth_provider") == "email" or uid.startswith("email_"):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="This account has been deleted.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        # If an external OAuth user explicitly re-signs in with a brand-new OAuth session, clear tombstone on /auth/login
+        await deleted_accounts_collection.delete_one({"uid": uid})
+
     now = ensure_utc(now_utc or datetime.now(UTC))
     local_today, canonical_tz = resolve_verified_local_date(
         tz_name=tz_name,
@@ -267,6 +274,7 @@ async def handle_user_login_and_registration(
         existing_user = await users_collection.find_one({"uid": uid}, {"_id": 0})
 
         if existing_user:
+            has_never_completed = existing_user.get("last_completed_local_date") is None
             existing_user, update_payload = sync_user_daily_state(
                 existing_user,
                 local_today=local_today,
@@ -277,8 +285,22 @@ async def handle_user_login_and_registration(
                 update_payload["last_timezone"] = canonical_tz
             if update_payload:
                 await users_collection.update_one({"uid": uid}, {"$set": update_payload})
-            existing_user = await _apply_optional_guest_merge(existing_user, guest_merge, local_today, now)
+            existing_user = await _apply_optional_guest_merge(
+                existing_user,
+                guest_merge,
+                local_today,
+                now,
+                allow_merge=has_never_completed,
+            )
             return _sanitize_public_user(existing_user)
+
+        # First-party Email accounts must exist in users_collection via register_email_account
+        if user_data.get("auth_provider") == "email" and uid.startswith("email_"):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Account not found or has been deleted.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
         unlock_dt = datetime(local_today.year, local_today.month, local_today.day, tzinfo=UTC)
         new_user: Dict[str, Any] = {
@@ -304,7 +326,13 @@ async def handle_user_login_and_registration(
         }
 
         await users_collection.insert_one(new_user)
-        new_user = await _apply_optional_guest_merge(new_user, guest_merge, local_today, now)
+        new_user = await _apply_optional_guest_merge(
+            new_user,
+            guest_merge,
+            local_today,
+            now,
+            allow_merge=True,
+        )
         return _sanitize_public_user(new_user)
 
     except HTTPException:
@@ -387,13 +415,21 @@ async def register_email_account(
     }
     try:
         await users_collection.insert_one(new_user)
-    except DuplicateKeyError:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="An account with this email already exists.",
-        )
+    except Exception as exc:
+        if is_duplicate_key_error(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists.",
+            )
+        raise
 
-    new_user = await _apply_optional_guest_merge(new_user, guest_merge, local_today, now)
+    new_user = await _apply_optional_guest_merge(
+        new_user,
+        guest_merge,
+        local_today,
+        now,
+        allow_merge=True,
+    )
     token = create_email_jwt(uid=uid, email=normalized_email)
     return {
         "token": token,
@@ -426,7 +462,7 @@ async def login_email_account(
         )
 
     profile = await handle_user_login_and_registration(
-        {"uid": existing["uid"], "email": normalized_email},
+        {"uid": existing["uid"], "email": normalized_email, "auth_provider": "email"},
         tz_offset_minutes=tz_offset_minutes,
         tz_name=tz_name,
         guest_merge=guest_merge,
@@ -439,9 +475,14 @@ async def login_email_account(
 
 
 async def delete_user_account(uid: str) -> Dict[str, Any]:
-    """Delete all backend user data, uploaded R2/MinIO/Firebase media, and Firebase Auth record."""
+    """Delete all backend user data, uploaded media, and record deletion tombstone to revoke stale JWTs."""
     from service.media.media_service import purge_all_user_media
 
+    await deleted_accounts_collection.update_one(
+        {"uid": uid},
+        {"$set": {"uid": uid, "deleted_at": datetime.now(UTC)}},
+        upsert=True,
+    )
     await purge_all_user_media(uid)
     await task_submission_collection.delete_many({"uid": uid})
     await media_uploads_collection.delete_many({"uid": uid})

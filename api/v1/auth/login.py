@@ -1,16 +1,8 @@
-"""
-Authentication endpoints (v2.0):
-- POST /api/v1/auth/login          — verify Bearer token (Firebase or Email JWT), sync local-time wave, optional Guest merge
-- POST /api/v1/auth/email/register — register Email/Password account + optional Guest streak/coin merge
-- POST /api/v1/auth/email/login    — sign in with Email/Password + optional Guest streak/coin merge
-- DELETE /api/v1/auth/account      — permanently delete account, submissions, and all stored media
-"""
-
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, Header, Request
 from pydantic import BaseModel, Field
 
 from common.helper_functions.rate_limiter import rate_limiter
@@ -30,6 +22,7 @@ class GuestMergePayload(BaseModel):
     reflection_note: Optional[str] = Field(default="", max_length=500)
     used_gentle_swap: bool = False
     gentle_reason: Optional[str] = Field(default=None, max_length=64)
+    share_anonymously: bool = True
     idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 
@@ -57,24 +50,19 @@ async def login(
     tz_offset_minutes: Optional[int] = Header(default=None, alias="X-Timezone-Offset-Minutes"),
     tz_name: Optional[str] = Header(default=None, alias="X-Timezone-Name"),
 ) -> Dict[str, Any]:
-    try:
-        await rate_limiter(
-            uid=user_data["uid"],
-            func_name="login",
-            max_requests=100,
-            time_window=60,
-        )
-        guest_dict = payload.guest_merge.model_dump() if (payload and payload.guest_merge) else None
-        return await handle_user_login_and_registration(
-            user_data,
-            tz_offset_minutes=tz_offset_minutes,
-            tz_name=tz_name,
-            guest_merge=guest_dict,
-        )
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(status_code=500, detail="Internal Server Error")
+    await rate_limiter(
+        uid=user_data["uid"],
+        func_name="login",
+        max_requests=100,
+        time_window=60,
+    )
+    guest_dict = payload.guest_merge.model_dump() if (payload and payload.guest_merge) else None
+    return await handle_user_login_and_registration(
+        user_data,
+        tz_offset_minutes=tz_offset_minutes,
+        tz_name=tz_name,
+        guest_merge=guest_dict,
+    )
 
 
 @router.post("/email/register", response_model=Dict[str, Any])
@@ -120,15 +108,10 @@ async def email_login(
 async def delete_account(
     user_data: Dict[str, Any] = Depends(verify_auth_token),
 ) -> Dict[str, Any]:
-    try:
-        await rate_limiter(
-            uid=user_data["uid"],
-            func_name="delete_account",
-            max_requests=10,
-            time_window=60,
-        )
-        return await delete_user_account(user_data["uid"])
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(status_code=500, detail="Failed to delete account")
+    await rate_limiter(
+        uid=user_data["uid"],
+        func_name="delete_account",
+        max_requests=10,
+        time_window=60,
+    )
+    return await delete_user_account(user_data["uid"])

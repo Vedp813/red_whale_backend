@@ -46,6 +46,7 @@ class SubmissionHistoryResponse(BaseModel):
     cur_gentle_task: str
     cur_task_status: str
     cur_task_local_date: str
+    total_completed: int = 0
     submissions: List[SubmissionHistoryItem]
     next_cursor: Optional[str] = None
     has_more: bool = False

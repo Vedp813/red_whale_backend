@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import os
+from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -19,6 +20,26 @@ class DuplicateKeyError(Exception):
     """Raised when a unique index constraint is violated."""
 
 
+def is_duplicate_key_error(exc: BaseException) -> bool:
+    """Matches both InMemoryAsyncCollection DuplicateKeyError and pymongo.errors.DuplicateKeyError."""
+    return isinstance(exc, DuplicateKeyError) or exc.__class__.__name__ == "DuplicateKeyError"
+
+
+def _mongo_comparable_key(val: Any) -> Tuple[int, Any]:
+    """Provides MongoDB-consistent ordering (null < numbers < strings < dates) instead of ASCII coercion."""
+    if val is None:
+        return (0, 0)
+    if isinstance(val, bool):
+        return (1, int(val))
+    if isinstance(val, (int, float)):
+        return (2, float(val))
+    if isinstance(val, datetime):
+        return (4, val.timestamp())
+    if isinstance(val, date):
+        return (4, val.toordinal())
+    return (3, str(val))
+
+
 class _InMemoryCursor:
     """Lightweight async Motor-compatible cursor used when MONGODB_URI is unset (tests/local dev)."""
 
@@ -28,10 +49,10 @@ class _InMemoryCursor:
     def sort(self, key: str | List[Tuple[str, int]], direction: int = 1) -> _InMemoryCursor:
         if isinstance(key, list):
             for k, d in reversed(key):
-                self._docs.sort(key=lambda doc: str(doc.get(k) or ""), reverse=(d < 0))
+                self._docs.sort(key=lambda doc: _mongo_comparable_key(doc.get(k)), reverse=(d < 0))
             return self
         reverse = direction < 0
-        self._docs.sort(key=lambda d: str(d.get(key) or ""), reverse=reverse)
+        self._docs.sort(key=lambda d: _mongo_comparable_key(d.get(key)), reverse=reverse)
         return self
 
     def limit(self, count: int) -> _InMemoryCursor:
@@ -45,7 +66,7 @@ class _InMemoryCursor:
 
 
 class InMemoryAsyncCollection:
-    """Minimal Motor-compatible async collection fallback with unique index enforcement."""
+    """Minimal Motor-compatible async collection fallback with unique index & atomic operator support."""
 
     def __init__(self) -> None:
         self._docs: List[Dict[str, Any]] = []
@@ -67,6 +88,20 @@ class InMemoryAsyncCollection:
                     return False
                 if "$ne" in v and not (doc_val != v["$ne"]):
                     return False
+                if "$nin" in v:
+                    excluded = v["$nin"]
+                    if isinstance(doc_val, list):
+                        if any(item in excluded for item in doc_val):
+                            return False
+                    elif doc_val in excluded:
+                        return False
+                if "$in" in v:
+                    allowed = v["$in"]
+                    if isinstance(doc_val, list):
+                        if not any(item in allowed for item in doc_val):
+                            return False
+                    elif doc_val not in allowed:
+                        return False
             else:
                 if doc_val != v:
                     return False
@@ -180,6 +215,12 @@ class InMemoryAsyncCollection:
             if "$inc" in update:
                 for key, delta in update["$inc"].items():
                     new_doc[key] = new_doc.get(key, 0) + delta
+            if "$addToSet" in update:
+                for key, item in update["$addToSet"].items():
+                    lst = list(new_doc.get(key) or [])
+                    if item not in lst:
+                        lst.append(item)
+                    new_doc[key] = lst
             res = await self.insert_one(new_doc)
             return SimpleNamespace(matched_count=0, modified_count=0, upserted_id=res.inserted_id)
 
@@ -231,6 +272,7 @@ async def ensure_production_indexes() -> None:
         submissions_col = redwhale_db["task_submission_collection"]
         reflections_col = redwhale_db["global_wave_reflections"]
         media_col = redwhale_db["media_uploads_collection"]
+        deleted_col = redwhale_db["deleted_accounts_collection"]
 
         await users_col.create_index([("uid", 1)], unique=True)
         await users_col.create_index([("auth_email", 1)], unique=True, sparse=True)
@@ -238,11 +280,14 @@ async def ensure_production_indexes() -> None:
         await submissions_col.create_index([("uid", 1), ("local_date", 1)], unique=True)
         await submissions_col.create_index([("idempotency_key", 1)], unique=True, sparse=True)
         await submissions_col.create_index([("uid", 1), ("created_at", -1)])
+        await submissions_col.create_index([("uid", 1), ("local_date", -1)])
 
+        await reflections_col.create_index([("reflection_id", 1)], unique=True)
         await reflections_col.create_index(
             [("local_date", 1), ("moderation_status", 1), ("ripples_count", -1)]
         )
         await media_col.create_index([("media_key", 1)], unique=True)
         await media_col.create_index([("uid", 1)])
+        await deleted_col.create_index([("uid", 1)], unique=True)
     except Exception as exc:
         logger.warning(f"Index initialization warning: {exc}")

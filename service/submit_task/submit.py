@@ -13,7 +13,7 @@ from common.helper_functions.image_sanitizer import (
     validate_and_strip_image_metadata,
 )
 from common.task_list import TASK_LIST, quest_for_local_date
-from config.db.mongo_db import DuplicateKeyError
+from config.db.mongo_db import is_duplicate_key_error
 from config.db.mongo_task_submission_collection import task_submission_collection
 from config.db.mongo_users_collection import users_collection
 from config.log.logger import logger
@@ -24,7 +24,7 @@ from service.auth.login import (
 from service.auth.timezone_utils import (
     ensure_utc,
     evaluate_streak_transition,
-    resolve_verified_local_date,
+    resolve_verified_timezone_info,
 )
 from service.media.media_service import (
     build_signed_media_view_url,
@@ -37,13 +37,13 @@ from service.wave.wave_service import (
 )
 
 
-def _parse_iso_date_strict(raw: str) -> date:
+def _parse_iso_date_strict(raw: str, field_label: str = "quest_date") -> date:
     try:
         return date.fromisoformat(raw.strip())
     except ValueError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid quest_date format. Expected YYYY-MM-DD.",
+            detail=f"Invalid {field_label} format. Expected YYYY-MM-DD.",
         )
 
 
@@ -93,7 +93,7 @@ async def submit_task_service(
 ) -> Dict[str, Any]:
     uid = user_data["uid"]
     now = ensure_utc(now_utc or datetime.now(UTC))
-    local_today, canonical_tz = resolve_verified_local_date(
+    local_today, canonical_tz, verified_tz_obj = resolve_verified_timezone_info(
         tz_name=tz_name,
         tz_offset_minutes=tz_offset_minutes,
         now_utc=now,
@@ -112,7 +112,9 @@ async def submit_task_service(
         )
 
     effective_iso = effective_date.isoformat()
-    cleaned_idem = (idempotency_key or "").strip() or None
+    raw_idem = (idempotency_key or "").strip()
+    # Namespace idempotency keys per user so cross-user strings can never collide
+    cleaned_idem = f"{uid}:{raw_idem}" if raw_idem else None
 
     user = await users_collection.find_one({"uid": uid}, {"_id": 0})
     if not user:
@@ -123,24 +125,31 @@ async def submit_task_service(
             now_utc=now,
         )
     else:
+        # Roll over against `effective_date` FIRST so a 1-day offline grace sync (`effective_date == yesterday`)
+        # does NOT prematurely zero out the user's existing multi-day streak against `local_today`!
         user, rollover_payload = sync_user_daily_state(
             user,
-            local_today=local_today,
+            local_today=effective_date,
             now_utc=now,
         )
         if rollover_payload:
             await users_collection.update_one({"uid": uid}, {"$set": rollover_payload})
 
-    # 1. Check idempotent replay by idempotency_key first (safe offline queue retry)
+    # 1. Check idempotent replay by idempotency_key (must match BOTH uid AND effective_iso!)
     if cleaned_idem:
         existing_by_idem = await task_submission_collection.find_one(
             {"idempotency_key": cleaned_idem},
             {"_id": 0},
         )
         if existing_by_idem:
-            if existing_by_idem.get("uid") != uid:
-                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Idempotency key collision.")
-            pulse = await get_global_wave_pulse(local_date_override=effective_date)
+            if existing_by_idem.get("uid") != uid or existing_by_idem.get("local_date") != effective_iso:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency key was already used for a different quest date.",
+                )
+            # Ensure user state reflects `local_today` on response
+            user, _ = sync_user_daily_state(user, local_today=local_today, now_utc=now)
+            pulse = await get_global_wave_pulse(local_date_override=effective_date, viewer_uid=uid)
             return {
                 "status": "success",
                 "idempotent_replay": True,
@@ -161,9 +170,7 @@ async def submit_task_service(
         {"uid": uid, "local_date": effective_iso},
         {"_id": 0},
     )
-    if existing_same_day is not None or (
-        effective_date == local_today and user.get("cur_task_status") == TaskStatus.DONE.value
-    ):
+    if existing_same_day is not None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="You have already completed today's task. Come back tomorrow!",
@@ -212,29 +219,50 @@ async def submit_task_service(
                 "created_at": now,
             }
         )
-    except DuplicateKeyError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="You have already completed today's task. Come back tomorrow!",
-        )
+    except Exception as exc:
+        if is_duplicate_key_error(exc):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="You have already completed today's task. Come back tomorrow!",
+            )
+        raise
 
     new_max_streak = max(new_cur_streak, int(user.get("max_streak", 0)))
     new_fish_coins = int(user.get("fish_coins", 0)) + 1
     is_today = effective_date == local_today
-    new_status = TaskStatus.DONE.value if is_today else user.get("cur_task_status", TaskStatus.NOT_DONE.value)
+    today_quest_entry = quest_for_local_date(local_today)
+    new_status = TaskStatus.DONE.value if is_today else TaskStatus.NOT_DONE.value
+
+    # When syncing yesterday's offline wave (`effective_date < local_today`), anchor `last_completed_at_utc`
+    # to the end of yesterday in the user's verified local timezone so they aren't locked out of completing
+    # today's live quest later in the day by a 14h cooldown from the morning sync timestamp!
+    if is_today:
+        recorded_completed_utc = now
+    else:
+        end_of_effective_local = datetime(
+            effective_date.year,
+            effective_date.month,
+            effective_date.day,
+            23,
+            59,
+            59,
+            tzinfo=verified_tz_obj,
+        ).astimezone(UTC)
+        recorded_completed_utc = min(now, end_of_effective_local)
 
     try:
         await users_collection.update_one(
             {"uid": uid},
             {
                 "$set": {
+                    "cur_task_id": int(today_quest_entry["task_id"]),
                     "cur_task_status": new_status,
                     "cur_streak": new_cur_streak,
                     "max_streak": new_max_streak,
                     "buoy_shields": remaining_shields,
                     "cur_task_local_date": local_today.isoformat(),
                     "last_completed_local_date": effective_iso,
-                    "last_completed_at_utc": now,
+                    "last_completed_at_utc": recorded_completed_utc,
                     "last_timezone": canonical_tz,
                 },
                 "$inc": {"fish_coins": 1},
@@ -248,7 +276,7 @@ async def submit_task_service(
             share_anonymously=share_anonymously,
             now_utc=now,
         )
-        pulse = await get_global_wave_pulse(local_date_override=effective_date)
+        pulse = await get_global_wave_pulse(local_date_override=effective_date, viewer_uid=uid)
 
         return {
             "status": "success",
@@ -259,7 +287,7 @@ async def submit_task_service(
             "max_streak": new_max_streak,
             "buoy_shields": remaining_shields,
             "used_buoy_shield": used_shield,
-            "cur_task_id": int(user.get("cur_task_id", task_id)),
+            "cur_task_id": int(today_quest_entry["task_id"]),
             "cur_task_status": new_status,
             "quest_date": effective_iso,
             "used_gentle_swap": bool(used_gentle_swap),
@@ -279,8 +307,11 @@ async def get_user_task_history(
     cursor: Optional[str] = None,
     limit: int = 20,
 ) -> Dict[str, Any]:
-    """Returns today's active quest pair + cursor-paginated submission history."""
+    """Returns today's active quest pair + total count + cursor-paginated submission history."""
     safe_limit = max(1, min(50, int(limit)))
+    if cursor is not None and cursor.strip():
+        _parse_iso_date_strict(cursor.strip(), field_label="cursor")
+
     user = await handle_user_login_and_registration(
         user_data,
         tz_offset_minutes=tz_offset_minutes,
@@ -289,6 +320,8 @@ async def get_user_task_history(
     uid = user["uid"]
     local_iso = user.get("cur_task_local_date") or datetime.now(UTC).date().isoformat()
     today_quest = quest_for_local_date(date.fromisoformat(local_iso))
+
+    total_completed = await task_submission_collection.count_documents({"uid": uid})
 
     query: Dict[str, Any] = {"uid": uid}
     if cursor and cursor.strip():
@@ -330,6 +363,7 @@ async def get_user_task_history(
         "cur_gentle_task": today_quest["gentle_task"],
         "cur_task_status": user.get("cur_task_status", TaskStatus.NOT_DONE.value),
         "cur_task_local_date": local_iso,
+        "total_completed": total_completed,
         "submissions": submissions,
         "next_cursor": next_cursor,
         "has_more": has_more,

@@ -8,13 +8,17 @@ from __future__ import annotations
 
 from typing import Any, Dict, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from common.helper_functions.image_sanitizer import MAX_UPLOAD_BYTES
 from common.helper_functions.rate_limiter import rate_limiter
 from service.auth.auth import verify_auth_token
-from service.media.media_service import create_presigned_upload_slot, receive_direct_put_upload
+from service.media.media_service import (
+    create_presigned_upload_slot,
+    receive_direct_put_upload,
+    serve_signed_inline_media,
+)
 
 router = APIRouter()
 
@@ -73,4 +77,18 @@ async def direct_put_media(
         ct=ct,
         max_bytes=max_bytes,
         sig=sig,
+    )
+
+
+@router.get("/view/{media_key:path}")
+async def view_signed_media(
+    media_key: str,
+    exp: int = Query(...),
+    sig: str = Query(...),
+) -> Response:
+    raw_bytes, mime = await serve_signed_inline_media(media_key=media_key, exp=exp, sig=sig)
+    return Response(
+        content=raw_bytes,
+        media_type=mime,
+        headers={"Cache-Control": "private, max-age=900"},
     )

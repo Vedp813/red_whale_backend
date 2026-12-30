@@ -21,6 +21,7 @@ EMAIL_JWT_TTL_SECONDS = 30 * 24 * 3600  # 30 days
 
 _cached_certs: Dict[str, str] = {}
 _cached_certs_expiry: float = 0.0
+_cached_certs_last_fetch: float = 0.0
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -82,26 +83,36 @@ def _verify_email_jwt(token: str) -> Dict[str, Any]:
         raise ValueError("Invalid JWT signature")
 
     payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("Malformed JWT payload")
     if payload.get("iss") != EMAIL_JWT_ISSUER:
         raise ValueError("Invalid JWT issuer")
     now = int(time.time())
-    if int(payload.get("exp", 0)) <= now:
+    raw_exp = payload.get("exp")
+    if not isinstance(raw_exp, (int, float)) or int(raw_exp) <= now:
         raise ValueError("Token has expired")
-    if not payload.get("uid"):
+    uid = payload.get("uid")
+    if not isinstance(uid, str) or not uid.strip():
         raise ValueError("Missing token UID")
     return payload
 
 
 def _fetch_google_cert_pem(kid: str) -> str:
-    global _cached_certs, _cached_certs_expiry
+    global _cached_certs, _cached_certs_expiry, _cached_certs_last_fetch
     import httpx
 
     now = time.monotonic()
-    if not _cached_certs or now >= _cached_certs_expiry or kid not in _cached_certs:
+    should_refresh = (
+        not _cached_certs
+        or now >= _cached_certs_expiry
+        or (kid not in _cached_certs and (now - _cached_certs_last_fetch) >= 60.0)
+    )
+    if should_refresh:
         resp = httpx.get(GOOGLE_CERTS_URL, timeout=10.0)
         resp.raise_for_status()
         _cached_certs = resp.json()
         _cached_certs_expiry = now + 3600.0
+        _cached_certs_last_fetch = now
 
     cert_pem = _cached_certs.get(kid)
     if not cert_pem:
@@ -145,10 +156,10 @@ def _verify_via_google_x509(token: str) -> Dict[str, Any]:
         raise ValueError("Malformed JWT")
 
     header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
-    if header.get("alg") != "RS256":
-        raise ValueError(f"Unexpected JWT alg: {header.get('alg')}")
+    if not isinstance(header, dict) or header.get("alg") != "RS256":
+        raise ValueError("Unexpected JWT alg")
     kid = header.get("kid")
-    if not kid:
+    if not isinstance(kid, str) or not kid:
         raise ValueError("Missing kid header")
 
     cert_pem = _fetch_google_cert_pem(kid)
@@ -171,6 +182,8 @@ def _verify_via_google_x509(token: str) -> Dict[str, Any]:
         _verify_rs256_with_openssl(signing_input, signature, cert_pem)
 
         decoded = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+        if not isinstance(decoded, dict):
+            raise ValueError("Malformed JWT payload")
         now = int(time.time())
         if int(decoded.get("exp", 0)) <= now - 30:
             raise ValueError("Firebase ID token has expired")
@@ -202,8 +215,14 @@ def decode_bearer_token(token: str) -> Dict[str, Any]:
     except Exception as exc:
         raise ValueError("Malformed JWT header") from exc
 
-    if header.get("alg") == "HS256":
+    if not isinstance(header, dict):
+        raise ValueError("Malformed JWT header object")
+
+    alg = header.get("alg")
+    if alg == "HS256":
         return _verify_email_jwt(cleaned)
+    if alg != "RS256":
+        raise ValueError("Unsupported JWT algorithm")
 
     try:
         import firebase_admin
@@ -258,5 +277,4 @@ def optional_auth_token(
         )
 
 
-# Backward-compatible alias
 verify_firebase_token = verify_auth_token
